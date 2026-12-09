@@ -11,7 +11,6 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Packstub\Agents\Facades\Agents;
-use Packstub\Agents\Support\AgentTokens;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\OAuthClientRegistry;
@@ -21,19 +20,19 @@ use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 
 /**
- * The authorization endpoint and its consent screen. GET renders the tool
- * picker; POST records the decision and either mints an authorization code
- * (redirect with ?code=) or reports access_denied (redirect with ?error=).
+ * The authorization endpoint and its consent screen. GET renders one
+ * confirmation for the requested read/write scopes; POST records the decision
+ * and either mints an authorization code (redirect with ?code=) or reports
+ * access_denied (redirect with ?error=).
  *
  * The consent screen is a plain controller + Blade rather than a Livewire
  * component because the endpoint contract requires POST /oauth/authorize to
  * answer with a 302 straight back to the client. A Livewire component submits
  * through /livewire/update, which cannot honour that contract.
  *
- * Consent is a limited grant: the token is scoped to the tools the person
- * ticks, or to "every tool my role allows" only when they explicitly ask for
- * that (allow_all). An empty selection is refused rather than turned into an
- * unrestricted token (empty tools means "no tool restriction" in AgentTokens).
+ * Consent is a scoped grant: the token carries the requested read/write
+ * abilities plus a snapshot of the tool names the role allowed at confirmation.
+ * The role is checked again on every later tool call.
  */
 final class AuthorizeController
 {
@@ -80,39 +79,35 @@ final class AuthorizeController
         }
 
         try {
-            $this->establishTenantContext($client, $actor);
+            $tenantSlug = $this->establishTenantContext($client, $actor);
         } catch (OAuthException $exception) {
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
 
-        $available = AgentTokens::availableTools();
-        $readTools = [];
-        $writeTools = [];
-
-        foreach ($available as $name => $meta) {
-            if ($meta['readOnly']) {
-                $readTools[$name] = $meta;
-            } else {
-                $writeTools[$name] = $meta;
-            }
-        }
+        [$accountName, $accountEmail] = $this->accountIdentity($actor);
+        $refreshPolicy = $this->refreshPolicy($scopes, $client);
+        $consentNonce = Pkce::random(32);
+        $this->rememberPendingRequest($request, $consentNonce, $client, $redirectUri, $challenge, $scopes, $state, $actor, $tenantSlug, $refreshPolicy);
 
         return response()->view('cmf-agent::oauth.consent', [
             'action' => url(trim((string) config('cmf-agent.oauth.path', 'oauth'), '/').'/authorize'),
             'clientName' => $client->name,
+            'accountName' => $accountName,
+            'accountEmail' => $accountEmail,
             'isFirstParty' => $client->is_first_party === true,
             'redirectHost' => $this->host($redirectUri),
             'scopes' => $scopes,
             'wantsRead' => in_array('read', $scopes, true),
             'wantsWrite' => in_array('write', $scopes, true),
             'scopeString' => implode(' ', $scopes),
-            'readTools' => $readTools,
-            'writeTools' => $writeTools,
             'state' => is_string($state) ? $state : null,
             'clientId' => $client->client_id,
             'redirectUri' => $redirectUri,
+            'consentNonce' => $consentNonce,
             'codeChallenge' => $challenge,
             'codeChallengeMethod' => 'S256',
+            'willIssueRefreshToken' => $refreshPolicy['will_issue_refresh_token'],
+            'refreshTokenTtlDays' => $refreshPolicy['refresh_token_ttl_days'],
         ]);
     }
 
@@ -126,6 +121,41 @@ final class AuthorizeController
 
         $redirectUri = (string) $request->input('redirect_uri');
         $state = $request->input('state');
+        $clientSlug = $client->tenant_slug;
+        $panel = Filament::getCurrentPanel();
+
+        if ($panel !== null && $panel->hasTenancy() && (! is_string($clientSlug) || trim($clientSlug) === '')) {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('access_denied', 'This client is not bound to a workspace.'),
+                $state,
+            ));
+        }
+
+        if ((string) $request->input('decision', 'deny') !== 'approve') {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('access_denied', 'The user denied the authorization request.'),
+                $state,
+            ));
+        }
+
+        $nonce = $request->input('consent_nonce');
+
+        if (! is_string($nonce) || $nonce === '') {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('invalid_request', 'The consent form is missing its one-time request identifier.'),
+                $state,
+            ));
+        }
+
+        $pending = $request->session()->get($this->pendingRequestKey($nonce));
+
+        if (! is_array($pending)) {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('invalid_request', 'The consent form has expired or was already used. Start again from the client.'),
+                $state,
+            ));
+        }
+
         $challenge = (string) $request->input('code_challenge');
         $method = (string) $request->input('code_challenge_method', '');
 
@@ -147,13 +177,6 @@ final class AuthorizeController
         abort_unless(AgentPlugin::tokenPageEnabled(), 404);
         abort_unless(Agents::allows(AgentPlugin::MANAGE_TOKENS), 403);
 
-        if ((string) $request->input('decision', 'deny') !== 'approve') {
-            return $this->redirectWith($redirectUri, $this->errorParams(
-                new OAuthException('access_denied', 'The user denied the authorization request.'),
-                $state,
-            ));
-        }
-
         $actor = Filament::auth()->user();
 
         if (! $actor instanceof Model) {
@@ -162,52 +185,35 @@ final class AuthorizeController
 
         try {
             $tenantSlug = $this->establishTenantContext($client, $actor);
+            $this->assertPendingRequest($request, $pending, $client, $redirectUri, $challenge, $scopes, $state, $actor);
+            $this->assertTenantContextUnchanged($request, $pending, $tenantSlug);
+            $this->assertRefreshPolicyUnchanged($request, $pending, $client, $scopes);
         } catch (OAuthException $exception) {
+            $this->forgetPendingRequest($request, $nonce, $pending);
+
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
-        }
-
-        $available = AgentTokens::availableTools();
-        $allowAll = $request->boolean('allow_all');
-        $selected = array_values(array_unique(array_filter((array) $request->input('tools', []), 'is_string')));
-
-        if (! $allowAll && $selected === []) {
-            return $this->redirectWith($redirectUri, $this->errorParams(
-                new OAuthException('invalid_request', 'Select at least one tool, or choose to allow every tool your role permits.'),
-                $state,
-            ));
-        }
-
-        foreach ($selected as $name) {
-            if (! isset($available[$name])) {
-                return $this->redirectWith($redirectUri, $this->errorParams(
-                    new OAuthException('invalid_request', 'Unknown tool: '.$name),
-                    $state,
-                ));
-            }
-
-            if (! $available[$name]['readOnly'] && ! in_array('write', $scopes, true)) {
-                return $this->redirectWith($redirectUri, $this->errorParams(
-                    new OAuthException('invalid_request', 'The write tool '.$name.' needs the write scope.'),
-                    $state,
-                ));
-            }
-
-            if ($available[$name]['readOnly'] && ! in_array('read', $scopes, true)) {
-                return $this->redirectWith($redirectUri, $this->errorParams(
-                    new OAuthException('invalid_request', 'The read-only tool '.$name.' needs the read scope.'),
-                    $state,
-                ));
-            }
         }
 
         try {
-            // Empty tools with allow_all means "every tool the role allows"; a non-empty
-            // selection scopes the token to exactly those names.
-            $toolsForGrant = $allowAll ? [] : $selected;
-            $issued = $this->issuer->issueCode($actor, $client, $redirectUri, $scopes, $toolsForGrant, $challenge, $tenantSlug);
+            $tools = $this->issuer->toolsForScopes($scopes);
+            $issued = $this->issuer->issueCode(
+                $actor,
+                $client,
+                $redirectUri,
+                $scopes,
+                $tools,
+                $challenge,
+                $tenantSlug,
+                $pending['will_issue_refresh_token'],
+                $pending['refresh_token_ttl_days'],
+            );
         } catch (OAuthException $exception) {
+            $this->forgetPendingRequest($request, $nonce, $pending);
+
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
+
+        $this->forgetPendingRequest($request, $nonce, $pending);
 
         return $this->redirectWith($redirectUri, array_filter([
             'code' => $issued['code'],
@@ -328,5 +334,209 @@ final class AuthorizeController
         $parts = parse_url($uri);
 
         return (string) (is_array($parts) ? ($parts['host'] ?? '') : '');
+    }
+
+    /** @return array{0: string, 1: string|null} */
+    private function accountIdentity(Model $actor): array
+    {
+        $name = $actor->getAttribute('name');
+        $email = $actor->getAttribute('email');
+        $name = is_string($name) ? trim($name) : '';
+        $email = is_string($email) ? trim($email) : '';
+
+        return [
+            $name !== '' ? $name : __('Current account'),
+            $email !== '' ? $email : null,
+        ];
+    }
+
+    /**
+     * Bind the browser-approved scope to the exact authorization request that
+     * rendered the consent screen. The client cannot turn a read request into a
+     * read/write grant by changing the POST body.
+     *
+     * @param  list<string>  $scopes
+     * @param  array{will_issue_refresh_token: bool, refresh_token_ttl_days: int}  $refreshPolicy
+     */
+    private function rememberPendingRequest(
+        Request $request,
+        string $nonce,
+        OAuthClient $client,
+        string $redirectUri,
+        string $challenge,
+        array $scopes,
+        mixed $state,
+        Model $actor,
+        ?string $tenantSlug,
+        array $refreshPolicy,
+    ): void {
+        $previousNonce = $request->session()->get($this->pendingPointerKey($client->client_id, $challenge));
+
+        if (is_string($previousNonce) && $previousNonce !== '') {
+            $request->session()->forget($this->pendingRequestKey($previousNonce));
+        }
+
+        $request->session()->put($this->pendingRequestKey($nonce), [
+            'client_id' => $client->client_id,
+            'redirect_uri' => $redirectUri,
+            'code_challenge' => $challenge,
+            'consent_nonce' => $nonce,
+            'scopes' => $this->canonicalScopes($scopes),
+            'state' => is_string($state) ? $state : null,
+            'user_type' => $actor->getMorphClass(),
+            'user_id' => (string) $actor->getKey(),
+            'tenant_slug' => $tenantSlug,
+            'will_issue_refresh_token' => $refreshPolicy['will_issue_refresh_token'],
+            'refresh_token_ttl_days' => $refreshPolicy['refresh_token_ttl_days'],
+            'expires_at' => now()->addMinutes(10)->getTimestamp(),
+        ]);
+
+        $request->session()->put($this->pendingPointerKey($client->client_id, $challenge), $nonce);
+    }
+
+    /**
+     * @param  list<string>  $scopes
+     * @return array<string, mixed>
+     *
+     * @throws OAuthException
+     */
+    private function assertPendingRequest(
+        Request $request,
+        array $pending,
+        OAuthClient $client,
+        string $redirectUri,
+        string $challenge,
+        array $scopes,
+        mixed $state,
+        Model $actor,
+    ): array {
+        if ((int) ($pending['expires_at'] ?? 0) < now()->getTimestamp()) {
+            throw new OAuthException('invalid_request', 'The authorization request is missing or has expired. Start again from the client.');
+        }
+
+        $sameRequest = ($pending['client_id'] ?? null) === $client->client_id
+            && ($pending['redirect_uri'] ?? null) === $redirectUri
+            && ($pending['code_challenge'] ?? null) === $challenge
+            && ($pending['consent_nonce'] ?? null) === (is_string($request->input('consent_nonce')) ? $request->input('consent_nonce') : null)
+            && ($pending['state'] ?? null) === (is_string($state) ? $state : null)
+            && ($pending['user_type'] ?? null) === $actor->getMorphClass()
+            && (string) ($pending['user_id'] ?? '') === (string) $actor->getKey();
+
+        if (! $sameRequest) {
+            throw new OAuthException('invalid_request', 'The authorization request changed after consent was shown.');
+        }
+
+        if (($pending['scopes'] ?? null) !== $this->canonicalScopes($scopes)) {
+            throw new OAuthException('invalid_scope', 'The requested scopes cannot be changed after consent is shown.');
+        }
+
+        return $pending;
+    }
+
+    /**
+     * The tenant was resolved and shown by GET. A later POST must resolve the
+     * same server-side workspace; client fields and the actor's broader
+     * membership are never enough to move an already-rendered grant.
+     *
+     * @param  array<string, mixed>  $pending
+     *
+     * @throws OAuthException
+     */
+    private function assertTenantContextUnchanged(
+        Request $request,
+        array $pending,
+        ?string $tenantSlug,
+    ): void {
+        if (($pending['tenant_slug'] ?? null) !== $tenantSlug) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The workspace changed after consent was shown. Start again from the client.');
+        }
+    }
+
+    /**
+     * Refresh can be promised on the consent screen only with the exact decision
+     * and TTL shown there. If mutable configuration or client grants move while
+     * the form is open, force a fresh render rather than widening or narrowing
+     * the grant silently.
+     *
+     * @param  array<string, mixed>  $pending
+     * @param  list<string>  $scopes
+     *
+     * @throws OAuthException
+     */
+    private function assertRefreshPolicyUnchanged(
+        Request $request,
+        array $pending,
+        OAuthClient $client,
+        array $scopes,
+    ): void {
+        $confirmed = $pending['will_issue_refresh_token'] ?? null;
+        $confirmedTtl = $pending['refresh_token_ttl_days'] ?? null;
+
+        if (! is_bool($confirmed) || ! is_int($confirmedTtl)) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The authorization request is missing its confirmed refresh policy. Start again from the client.');
+        }
+
+        $current = $this->refreshPolicy($scopes, $client);
+        $changed = $confirmed !== $current['will_issue_refresh_token'];
+
+        if (! $changed && $confirmed && $confirmedTtl !== $current['refresh_token_ttl_days']) {
+            $changed = true;
+        }
+
+        if ($changed) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The refresh policy changed after consent was shown. Start again from the client.');
+        }
+    }
+
+    /**
+     * @param  list<string>  $scopes
+     * @return array{will_issue_refresh_token: bool, refresh_token_ttl_days: int}
+     */
+    private function refreshPolicy(array $scopes, OAuthClient $client): array
+    {
+        return [
+            'will_issue_refresh_token' => $this->issuer->willIssueRefreshToken($scopes, $client),
+            'refresh_token_ttl_days' => $this->issuer->refreshTokenTtlDays(),
+        ];
+    }
+
+    private function forgetPendingRequest(Request $request, string $nonce, array $pending): void
+    {
+        $request->session()->forget($this->pendingRequestKey($nonce));
+
+        $clientId = (string) ($pending['client_id'] ?? '');
+        $challenge = (string) ($pending['code_challenge'] ?? '');
+        $pointerKey = $this->pendingPointerKey($clientId, $challenge);
+
+        if ($request->session()->get($pointerKey) === $nonce) {
+            $request->session()->forget($pointerKey);
+        }
+    }
+
+    private function pendingRequestKey(string $nonce): string
+    {
+        return 'cmf_agent_oauth_pending.nonce.'.$nonce;
+    }
+
+    private function pendingPointerKey(string $clientId, string $challenge): string
+    {
+        return 'cmf_agent_oauth_pending.pointer.'.hash('sha256', $clientId."\0".$challenge);
+    }
+
+    /**
+     * @param  list<string>  $scopes
+     * @return list<string>
+     */
+    private function canonicalScopes(array $scopes): array
+    {
+        sort($scopes);
+
+        return array_values($scopes);
     }
 }

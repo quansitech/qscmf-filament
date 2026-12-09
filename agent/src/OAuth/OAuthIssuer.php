@@ -28,16 +28,21 @@ use RuntimeException;
  * a replay can revoke exactly that one authorization's live tokens instead of
  * guessing by (client, user) and collaterally revoking unrelated grants.
  *
- * The token abilities are resolved with AgentTokens::abilities() while the
- * person is authenticated on the consent screen, then stored on the code and
- * token rows. The token endpoint itself carries no session, so resolving them
- * there would see an empty tool list; carrying them forward keeps the minted
- * token identical to what the person ticked.
+ * The consent screen snapshots the tool names the person's current role allows
+ * within the requested read/write scopes. OAuthIssuer stores those names and
+ * resolves their tool abilities while the person is authenticated; the token
+ * endpoint itself carries no session. Later role checks still run on every MCP
+ * call, so this snapshot can only narrow access below the role's current grant.
  */
 final class OAuthIssuer
 {
     /** @var list<string> */
     public const SCOPES = ['read', 'write', 'offline_access', 'tools'];
+
+    private const OFFLINE_ACCESS_ABILITY = 'offline_access';
+
+    /** Internal code markers are never promoted into an access token. */
+    private const CONFIRMED_REFRESH_PREFIX = 'confirmed_refresh:';
 
     public function __construct(private readonly ?AuthorizationRevoker $revoker = null) {}
 
@@ -53,12 +58,30 @@ final class OAuthIssuer
     /**
      * @param  array<int, string>  $scopes
      * @param  array<int, string>  $tools
+     * @param  bool  $willIssueRefreshToken  the decision rendered by the consent screen
+     * @param  int  $refreshTtlDays  the lifetime rendered by the consent screen
      * @return array{code: string, model: OAuthAuthCode}
      */
-    public function issueCode(Model $user, OAuthClient $client, string $redirectUri, array $scopes, array $tools, string $codeChallenge, ?string $tenantSlug = null): array
+    public function issueCode(
+        Model $user,
+        OAuthClient $client,
+        string $redirectUri,
+        array $scopes,
+        array $tools,
+        string $codeChallenge,
+        ?string $tenantSlug = null,
+        bool $willIssueRefreshToken = false,
+        int $refreshTtlDays = 1,
+    ): array
     {
         $code = Pkce::random(32);
         $abilities = $this->abilitiesFor($scopes, $tools, $tenantSlug);
+
+        if ($willIssueRefreshToken) {
+            $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+            $abilities[] = self::CONFIRMED_REFRESH_PREFIX.max(1, $refreshTtlDays);
+        }
+
         $chainId = $this->freshChainId();
 
         OAuthChain::query()->create([
@@ -91,12 +114,19 @@ final class OAuthIssuer
     /**
      * @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>, token: OAuthToken}
      */
-    public function exchangeCode(string $clientId, string $clientName, string $code, string $redirectUri, string $verifier): array
+    public function exchangeCode(
+        string $clientId,
+        string $clientName,
+        string $code,
+        string $redirectUri,
+        string $verifier,
+        bool $refreshGrantAllowed = false,
+    ): array
     {
         $hash = hash('sha256', $code);
 
         try {
-            return DB::transaction(function () use ($clientId, $clientName, $hash, $redirectUri, $verifier): array {
+            return DB::transaction(function () use ($clientId, $clientName, $hash, $redirectUri, $verifier, $refreshGrantAllowed): array {
                 /** @var OAuthAuthCode|null $row */
                 $row = OAuthAuthCode::query()->where('code_hash', $hash)->lockForUpdate()->first();
 
@@ -126,13 +156,38 @@ final class OAuthIssuer
                     throw new OAuthException('invalid_grant', 'PKCE verification failed.');
                 }
 
-                $row->forceFill(['consumed_at' => now()])->save();
-
                 $user = $row->user;
 
-                if (! $user instanceof Model) {
+                if (! $user instanceof Model
+                    || (string) $user->getMorphClass() !== (string) $row->user_type
+                    || (string) $user->getKey() !== (string) $row->user_id) {
                     throw new OAuthException('invalid_grant', 'Authorization code has no user.');
                 }
+
+                // Validate the confirmed refresh promise while the code row is
+                // locked. A drift is a hard failure, so the consumed code cannot
+                // be replayed after configuration is restored.
+                $confirmedTtl = null;
+                $codeAbilities = [];
+
+                foreach ((array) $row->abilities as $ability) {
+                    if (! is_string($ability)) {
+                        continue;
+                    }
+
+                    if (str_starts_with($ability, self::CONFIRMED_REFRESH_PREFIX)) {
+                        $confirmedTtl = (int) substr($ability, strlen(self::CONFIRMED_REFRESH_PREFIX));
+                        continue;
+                    }
+
+                    $codeAbilities[] = $ability;
+                }
+
+                if ($confirmedTtl !== null && $confirmedTtl !== $this->refreshTokenTtlDays()) {
+                    throw new ConfirmedRefreshPolicyChanged((string) $row->chain_id);
+                }
+
+                $row->forceFill(['consumed_at' => now()])->save();
 
                 $issued = $this->issueTokenFor(
                     $user,
@@ -140,8 +195,9 @@ final class OAuthIssuer
                     $clientName,
                     (array) $row->scopes,
                     (array) $row->tools,
-                    (array) $row->abilities,
+                    $codeAbilities,
                     $row->chain_id,
+                    refreshGrantAllowed: $refreshGrantAllowed,
                 );
                 $row->forceFill(['access_token_id' => $issued['token']->access_token_id])->save();
 
@@ -156,6 +212,19 @@ final class OAuthIssuer
             $this->log('reuse_detected', $clientId, null, ['reason' => 'authorization_code_replay']);
 
             throw new OAuthException('invalid_grant', 'Authorization code has already been used.');
+        } catch (ConfirmedRefreshPolicyChanged $changed) {
+            // Commit revocation after the exchange transaction unwinds, like the
+            // refresh replay path, so rollback cannot restore the denied chain.
+            $this->revokeChain($changed->chainId);
+
+            OAuthAuthCode::query()
+                ->where('chain_id', $changed->chainId)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
+
+            $this->log('reuse_detected', $clientId, null, ['reason' => 'confirmed_refresh_policy_changed']);
+
+            throw new OAuthException('invalid_grant', 'The confirmed refresh lifetime changed before the code was exchanged.');
         }
     }
 
@@ -215,13 +284,17 @@ final class OAuthIssuer
                     throw new RefreshReuse((string) $row->chain_id);
                 }
 
-                if ($row->refresh_expires_at !== null && $row->refresh_expires_at->isPast()) {
+                $refreshExpiresAt = $row->effectiveRefreshExpiresAt();
+
+                if ($refreshExpiresAt === null || $refreshExpiresAt->isPast()) {
                     throw new OAuthException('invalid_grant', 'Refresh token has expired.');
                 }
 
                 $user = $row->user;
 
-                if (! $user instanceof Model) {
+                if (! $user instanceof Model
+                    || (string) $user->getMorphClass() !== (string) $row->user_type
+                    || (string) $user->getKey() !== (string) $row->user_id) {
                     throw new OAuthException('invalid_grant', 'Refresh token has no user.');
                 }
 
@@ -241,7 +314,16 @@ final class OAuthIssuer
                 $this->revoker()->revokeAccessTokenId($row->access_token_id);
                 $row->forceFill(['revoked_at' => now()])->save();
 
-                return $this->issueTokenFor($user, $clientId, $clientName, $scopes, $tools, $abilities, (string) $row->chain_id);
+                return $this->issueTokenFor(
+                    $user,
+                    $clientId,
+                    $clientName,
+                    $scopes,
+                    $tools,
+                    $abilities,
+                    (string) $row->chain_id,
+                    refreshGrantAlreadyPresent: true,
+                );
             }, 3);
         } catch (RefreshInvalidGrant $invalid) {
             // Ending the chain happens in its own committed transaction AFTER this read
@@ -270,6 +352,24 @@ final class OAuthIssuer
 
             throw new OAuthException('temporarily_unavailable', 'The authorization server is busy; please retry.', 503);
         }
+    }
+
+    /**
+     * A client that loses the refresh_token grant cannot reactivate an existing
+     * chain merely by restoring the grant later. Only the exact client owner of
+     * the presented token may select the chain to revoke.
+     */
+    public function revokeRefreshTokenForDisallowedClient(string $clientId, string $refreshToken): void
+    {
+        $row = OAuthToken::query()
+            ->where('refresh_token_hash', hash('sha256', $refreshToken))
+            ->first();
+
+        if (! $row instanceof OAuthToken || $row->client_id !== $clientId) {
+            return;
+        }
+
+        $this->revoker()->revokeChain($row->chain_id);
     }
 
     /**
@@ -345,10 +445,37 @@ final class OAuthIssuer
         $this->revoker()->revokeAccessTokenId($accessTokenId);
     }
 
-    /** Revoke every token issued under one authorization chain (all rotations). */
-    public function revokeChain(?string $chainId): void
+    /**
+     * Owner-scoped UI/API revocation. Audit only the call that atomically won
+     * the active -> revoked transition; duplicate clicks are still safe and
+     * reconcile any token rows left by an interrupted earlier attempt.
+     *
+     * @return array{chain: OAuthChain, transitioned: bool}|null
+     */
+    public function revokeAuthorizationForOwner(int $chainRowId, Model $owner): ?array
     {
-        $this->revoker()->revokeChain($chainId);
+        $result = $this->revoker()->revokeOwnedChain($chainRowId, $owner);
+
+        if ($result !== null && $result['transitioned']) {
+            $chain = $result['chain'];
+
+            $this->log('revoke_ui', $chain->client_id, (int) $chain->user_id, [
+                'source' => 'agent_guide',
+                'chain_row_id' => (int) $chain->getKey(),
+                'chain_id' => $chain->chain_id,
+            ]);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Revoke every token issued under one authorization chain (all rotations).
+     * Returns true only for the call that atomically moved the chain to revoked.
+     */
+    public function revokeChain(?string $chainId): bool
+    {
+        return $this->revoker()->revokeChain($chainId);
     }
 
     /**
@@ -357,7 +484,17 @@ final class OAuthIssuer
      * @param  list<string>  $abilities
      * @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>, token: OAuthToken}
      */
-    private function issueTokenFor(Model $user, string $clientId, string $clientName, array $scopes, array $tools, array $abilities, string $chainId): array
+    private function issueTokenFor(
+        Model $user,
+        string $clientId,
+        string $clientName,
+        array $scopes,
+        array $tools,
+        array $abilities,
+        string $chainId,
+        bool $refreshGrantAlreadyPresent = false,
+        bool $refreshGrantAllowed = true,
+    ): array
     {
         $ttlMinutes = max(1, (int) config('cmf-agent.oauth.access_token_ttl_minutes', 60));
 
@@ -372,10 +509,18 @@ final class OAuthIssuer
         $refreshHash = null;
         $refreshExpires = null;
 
-        if ((bool) config('cmf-agent.oauth.refresh_token', true) && in_array('offline_access', $scopes, true)) {
+        $canIssueRefresh = $refreshGrantAllowed
+            && $this->willIssueRefreshToken($scopes)
+            && ($refreshGrantAlreadyPresent || in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true));
+
+        if ($canIssueRefresh) {
+            if (! in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true)) {
+                $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+            }
+
             $refreshPlain = Pkce::random(48);
             $refreshHash = hash('sha256', $refreshPlain);
-            $refreshExpires = now()->addDays((int) config('cmf-agent.oauth.refresh_token_ttl_days', 30));
+            $refreshExpires = now()->addDays($this->refreshTokenTtlDays());
         }
 
         $row = OAuthToken::query()->create([
@@ -443,10 +588,54 @@ final class OAuthIssuer
         }
 
         try {
-            return AgentTokens::abilities($abilities, array_values($tools), $tenantSlug);
+            $resolved = AgentTokens::abilities($abilities, array_values($tools), $tenantSlug);
+
+            // An empty snapshot must stay distinct from "no tool scope": the
+            // latter means every tool the role allows, which would let a tool
+            // registered after consent become visible. The empty suffix is an
+            // inert marker because no real MCP tool can have an empty name.
+            if ($tools === []) {
+                $resolved[] = 'tool:';
+            }
+
+            return $resolved;
         } catch (InvalidArgumentException $exception) {
             throw new OAuthException('invalid_request', $exception->getMessage());
         }
+    }
+
+    /**
+     * Snapshot the currently role-allowed tools that fit the requested scopes.
+     *
+     * @param  array<int, string>  $scopes
+     * @return list<string>
+     */
+    public function toolsForScopes(array $scopes): array
+    {
+        $canRead = in_array('read', $scopes, true);
+        $canWrite = in_array('write', $scopes, true);
+        $tools = [];
+
+        foreach (AgentTokens::availableTools() as $name => $tool) {
+            if (($canRead && $tool['readOnly']) || ($canWrite && ! $tool['readOnly'])) {
+                $tools[] = $name;
+            }
+        }
+
+        return $tools;
+    }
+
+    /** @param  array<int, string>  $scopes */
+    public function willIssueRefreshToken(array $scopes, ?OAuthClient $client = null): bool
+    {
+        return (bool) config('cmf-agent.oauth.refresh_token', true)
+            && in_array('offline_access', $scopes, true)
+            && ($client === null || $client->allowsGrant('refresh_token'));
+    }
+
+    public function refreshTokenTtlDays(): int
+    {
+        return max(1, (int) config('cmf-agent.oauth.refresh_token_ttl_days', 1));
     }
 
     /**
@@ -454,8 +643,12 @@ final class OAuthIssuer
      *
      * @return list<string>
      */
-    public function normalizeScopes(?string $scope): array
+    public function normalizeScopes(mixed $scope): array
     {
+        if ($scope !== null && ! is_string($scope)) {
+            throw new OAuthException('invalid_scope', 'scope must be a space-delimited string.');
+        }
+
         $raw = trim((string) $scope);
 
         if ($raw === '') {
@@ -509,6 +702,15 @@ final class CodeReplay extends RuntimeException
     public function __construct(public readonly ?string $chainId)
     {
         parent::__construct('Authorization code replayed.');
+    }
+}
+
+/** @internal carries the chain whose confirmed refresh promise no longer matches config. */
+final class ConfirmedRefreshPolicyChanged extends RuntimeException
+{
+    public function __construct(public readonly string $chainId)
+    {
+        parent::__construct('Confirmed refresh policy changed.');
     }
 }
 

@@ -226,6 +226,72 @@ final class OAuthReworkTest extends TestCase
         $this->assertTrue(Schema::hasColumn('cmf_agent_oauth_tokens', 'chain_id'));
     }
 
+    public function test_binary_user_type_collation_migration_is_safe_on_sqlite(): void
+    {
+        $migration = require __DIR__.'/../../database/migrations/2026_12_14_000001_enforce_binary_user_type_collation.php';
+        $migration->up();
+        $migration->up();
+        $migration->down();
+
+        $this->assertTrue(Schema::hasColumn('cmf_agent_oauth_chains', 'user_type'));
+        $this->assertTrue(Schema::hasColumn('cmf_agent_oauth_tokens', 'user_type'));
+        $this->assertTrue(Schema::hasColumn('cmf_agent_oauth_codes', 'user_type'));
+    }
+
+    public function test_refresh_expiry_backfill_uses_the_legacy_thirty_day_policy(): void
+    {
+        $createdAt = now()->subDays(40)->startOfSecond();
+
+        DB::table('cmf_agent_oauth_tokens')->insert([
+            [
+                'client_id' => 'legacy-null-refresh',
+                'user_id' => 1,
+                'user_type' => 'x',
+                'access_token_id' => null,
+                'refresh_token_hash' => hash('sha256', 'legacy-refresh'),
+                'scopes' => json_encode(['read', 'offline_access']),
+                'tools' => json_encode([]),
+                'abilities' => json_encode(['read']),
+                'chain_id' => null,
+                'expires_at' => null,
+                'refresh_expires_at' => null,
+                'revoked_at' => null,
+                'created_at' => $createdAt,
+                'updated_at' => $createdAt,
+            ],
+            [
+                'client_id' => 'legacy-no-refresh',
+                'user_id' => 1,
+                'user_type' => 'x',
+                'access_token_id' => null,
+                'refresh_token_hash' => null,
+                'scopes' => json_encode(['read']),
+                'tools' => json_encode([]),
+                'abilities' => json_encode(['read']),
+                'chain_id' => null,
+                'expires_at' => null,
+                'refresh_expires_at' => null,
+                'revoked_at' => null,
+                'created_at' => $createdAt,
+                'updated_at' => $createdAt,
+            ],
+        ]);
+
+        $migration = require __DIR__.'/../../database/migrations/2026_12_14_000002_backfill_legacy_oauth_refresh_expiry.php';
+        $migration->up();
+
+        $backfilled = DB::table('cmf_agent_oauth_tokens')
+            ->where('client_id', 'legacy-null-refresh')
+            ->value('refresh_expires_at');
+        $this->assertNotNull($backfilled);
+        $this->assertTrue(
+            \Illuminate\Support\Carbon::parse($backfilled)->equalTo($createdAt->copy()->addDays(OAuthToken::LEGACY_REFRESH_TTL_DAYS)),
+        );
+        $this->assertNull(
+            DB::table('cmf_agent_oauth_tokens')->where('client_id', 'legacy-no-refresh')->value('refresh_expires_at'),
+        );
+    }
+
     public function test_incremental_migration_revokes_legacy_authorizations(): void
     {
         DB::table('cmf_agent_oauth_tokens')->insert([
@@ -443,6 +509,16 @@ final class OAuthReworkTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge, string $scope = 'read'): string
     {
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => $scope,
+            'state' => 'st',
+        ]))->assertOk();
+
         $response = $this->post('/oauth/authorize', [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -451,8 +527,8 @@ final class OAuthReworkTest extends TestCase
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
             'scope' => $scope,
-            'tools' => ['registered_test_tool'],
             'state' => 'st',
+            ...$this->consentNonceField($consent),
         ])->assertRedirect();
 
         $query = $this->queryParams($response);
